@@ -15,7 +15,7 @@ from class_types import Serie, Movie, SubtitleTranslate, MissingSubtitle
 from logging.handlers import TimedRotatingFileHandler
 
 # Version reported in the startup banner; keep in sync with the release tags
-__version__ = "0.4"
+__version__ = "0.5"
 
 
 def get_env_or_default(env, default):
@@ -126,6 +126,7 @@ min_subtitle_age = parse_int("MIN_SUBTITLE_AGE_SECONDS", 24 * 60 * 60)
 # MAX_TRANSLATIONS_PER_SCAN: maximum number of translation requests queued
 #   per scan, to protect a paid translation service from large bursts.
 max_retries = parse_int("MAX_RETRIES", 3)
+retry_backoff = parse_int("RETRY_BACKOFF_SECONDS", 300)
 max_translations_per_scan = parse_int("MAX_TRANSLATIONS_PER_SCAN", 0)
 # Minimum number of seconds to wait between two translation requests sent
 # by this container. 0 disables the delay. This is a simple rate limiter
@@ -136,6 +137,7 @@ translation_delay = parse_int("TRANSLATION_DELAY_SECONDS", 0)
 # completed, so a scan cannot queue a duplicate while Bazarr is still
 # re-indexing the newly written subtitle. 0 disables the cooldown.
 requeue_cooldown = parse_int("REQUEUE_COOLDOWN_SECONDS", 300)
+shutdown_timeout = parse_int("SHUTDOWN_TIMEOUT_SECONDS", 0)
 # When true, the script only logs which translations it would request and
 # never sends anything to Bazarr. Useful to validate a new configuration
 # (language lists, path mapping, age gate) before real translations start.
@@ -157,6 +159,7 @@ shutdown_event = asyncio.Event()
 shutdown_thread_event = threading.Event()
 # Failed translation attempts per task key, used to enforce MAX_RETRIES
 failure_counts: dict[str, int] = {}
+failure_times: dict[str, float] = {}
 failure_lock = threading.Lock()
 # Translation task keys with the time they completed, used with
 # REQUEUE_COOLDOWN_SECONDS to suppress re-queueing duplicates. Keyed by
@@ -172,21 +175,16 @@ logger = logging.getLogger("bazarr_lingarr")
 
 def is_subtitle_old_enough(path: str, age_cache: dict[str, bool]) -> bool:
     """
-    Return True only if the subtitle file at `path` is at least
-    `min_subtitle_age` seconds old, based on its modification time.
-    The modification time corresponds to the moment Bazarr wrote the
-    file to disk, so this effectively delays translation until Bazarr
-    has had `min_subtitle_age` seconds to satisfy the language through
-    its providers.
+    Return whether a source subtitle satisfies the minimum age gate.
 
-    If the file cannot be inspected (not mounted, permission issue),
-    the subtitle is skipped and a warning is logged, so that a path
-    mapping problem never silently disables the age gate.
-
-    Results are cached in `age_cache` so a source file that is checked
-    for several missing languages is only inspected (and warned about)
-    once per scan.
+    A zero or negative configured age disables the gate without inspecting
+    the file. Otherwise, an inaccessible file is rejected with a warning so
+    a path mapping problem cannot silently disable the configured gate.
+    Results are cached per scan.
     """
+    if min_subtitle_age <= 0:
+        return True
+
     cached = age_cache.get(path)
     if cached is not None:
         return cached
@@ -234,6 +232,19 @@ async def api_get_parsed(
         return None
 
 
+def parse_api_items(data, model) -> list:
+    """Parse valid list entries and skip malformed items individually."""
+    if not isinstance(data, list):
+        raise ValueError(f"Expected a list, got {type(data).__name__}")
+    items = []
+    for index, obj in enumerate(data):
+        try:
+            items.append(model.from_dict(obj))
+        except ValueError as exc:
+            logger.warning(f"Skipping malformed API entry at index {index}: {exc}")
+    return items
+
+
 async def get_episodes_metadata(
     client: httpx.AsyncClient,
     base_url: str,
@@ -261,7 +272,7 @@ async def get_episodes_metadata(
         client,
         f"{base_url}/api/episodes",
         api_key,
-        parse=lambda data: [Serie.from_dict(obj) for obj in data],
+        parse=lambda data: parse_api_items(data, Serie),
         params=params,
         error_context=f"getting episode metadata for series: {series_ids}, episodes: {episode_ids}",
     )
@@ -289,7 +300,7 @@ async def get_wanted_episodes(
         client,
         f"{base_url}/api/episodes/wanted",
         api_key,
-        parse=lambda data: [Serie.from_dict(obj) for obj in data],
+        parse=lambda data: parse_api_items(data, Serie),
         params={"start": start, "length": length},
         error_context="getting wanted episodes",
     )
@@ -318,7 +329,7 @@ async def get_movies_metadata(
         client,
         f"{base_url}/api/movies",
         api_key,
-        parse=lambda data: [Movie.from_dict(obj) for obj in data],
+        parse=lambda data: parse_api_items(data, Movie),
         params=params,
         error_context=f"getting movie metadata for movies: {movie_ids}",
     )
@@ -346,7 +357,7 @@ async def get_wanted_movies(
         client,
         f"{base_url}/api/movies/wanted",
         api_key,
-        parse=lambda data: [Movie.from_dict(obj) for obj in data],
+        parse=lambda data: parse_api_items(data, Movie),
         params={"start": start, "length": length},
         error_context="getting wanted movies",
     )
@@ -373,7 +384,6 @@ async def find_base_language_subtitles_from_missing_subtitles(
     base_url: str,
     api_key: str,
     videos: List[Serie] | List[Movie],
-    budget: Optional[ScanBudget] = None,
 ) -> Optional[List[SubtitleTranslate]]:
     # Making a video id to missing-subtitles map, useful later on.
     # The full MissingSubtitle entry is kept instead of only its code2:
@@ -492,24 +502,6 @@ async def find_base_language_subtitles_from_missing_subtitles(
                     f"{skipped_no_source} without a usable source)")
         return None
 
-    # The cap applies per scan cycle, to protect a (paid) translation
-    # service from large bursts queued in one go.
-    remaining = budget.remaining() if budget is not None else None
-    if remaining is not None and len(subtitles_to_translate) > remaining:
-        logger.warning(
-            f"Found {len(subtitles_to_translate)} matching subtitles, "
-            f"capping this scan cycle at MAX_TRANSLATIONS_PER_SCAN={max_translations_per_scan} "
-            f"({remaining} remaining)"
-        )
-        subtitles_to_translate = subtitles_to_translate[:remaining]
-
-    if len(subtitles_to_translate) == 0:
-        # Only reachable when the per-cycle budget capped the list to zero:
-        # all matches are deferred to the next cycle. None (not []) tells
-        # the caller that this scan has nothing left to queue.
-        logger.info("All matching subtitles deferred to the next scan cycle: the per-cycle budget is exhausted")
-        return None
-
     logger.debug(f"Matching subtitles: {[asdict(w) for w in subtitles_to_translate]}")
     logger.info(f"Found {len(subtitles_to_translate)} matching subtitles to translate "
                 f"(skipped: {skipped_already_queued} already in the queue, "
@@ -518,17 +510,20 @@ async def find_base_language_subtitles_from_missing_subtitles(
     return subtitles_to_translate
 
 
-def queue_subtitles_for_translation(subtitles: List[SubtitleTranslate]) -> int:
+def queue_subtitles_for_translation(
+    subtitles: List[SubtitleTranslate], budget: Optional[ScanBudget] = None
+) -> int:
     queued = 0
     skipped_retries = 0
+    skipped_backoff = 0
     skipped_cooldown = 0
+    skipped_duplicates = 0
+    deferred = 0
     for sub in subtitles:
         key = task_key(sub.is_serie, sub.video_id, sub.to_language, sub.to_forced, sub.to_hi)
-        # Skip items that have exceeded the retry limit, so a permanently
-        # failing subtitle cannot hammer a (paid) translation service forever.
-        # The counter is read under the lock because worker threads update it.
         with failure_lock:
             failures = failure_counts.get(key, 0)
+            last_failure = failure_times.get(key)
         if max_retries > 0 and failures >= max_retries:
             logger.warning(
                 f"Skipping translation of {sub.base_subtitle.path} to {sub.to_language}: "
@@ -537,9 +532,14 @@ def queue_subtitles_for_translation(subtitles: List[SubtitleTranslate]) -> int:
             )
             skipped_retries += 1
             continue
-        # Suppress re-queueing a translation for a short time after it
-        # completed: Bazarr has not re-indexed the newly written subtitle
-        # yet, so it would still appear missing and be queued twice.
+        if failures > 0 and retry_backoff > 0 and last_failure is not None:
+            backoff = retry_backoff * failures
+            elapsed = time.monotonic() - last_failure
+            if elapsed < backoff:
+                logger.debug(f"Skipping {sub.base_subtitle.path} to {sub.to_language}, "
+                             f"retry backoff has {int(backoff - elapsed)} seconds remaining")
+                skipped_backoff += 1
+                continue
         if requeue_cooldown > 0:
             with completion_lock:
                 last_completed = recent_completions.get(key)
@@ -549,20 +549,33 @@ def queue_subtitles_for_translation(subtitles: List[SubtitleTranslate]) -> int:
                              f"have re-indexed the new subtitle yet")
                 skipped_cooldown += 1
                 continue
+        remaining = budget.remaining() if budget is not None else None
+        if remaining is not None and remaining <= 0:
+            deferred += 1
+            continue
         variant = f"{'.forced' if sub.to_forced else ''}{'.hi' if sub.to_hi else ''}"
         if dry_run:
-            # DRY_RUN: log the request without queueing it, so a new setup
-            # can be validated before real translations are triggered
             logger.info(f"[DRY RUN] Would translate {sub.base_subtitle.path} to: {sub.to_language}{variant}")
             queued += 1
+        elif task_queue.put(sub):
+            queued += 1
+            logger.info(f"Queued: {sub.base_subtitle.path} to be translated to: {sub.to_language}{variant}")
+        else:
+            skipped_duplicates += 1
             continue
-        task_queue.put(sub)
-        queued += 1
-        logger.info(f"Queued: {sub.base_subtitle.path} to be translated to: {sub.to_language}{variant}")
+        if budget is not None:
+            budget.consume(1)
     if skipped_retries:
         logger.info(f"Skipped {skipped_retries} translations that exceeded the retry limit")
+    if skipped_backoff:
+        logger.info(f"Skipped {skipped_backoff} translations that are waiting for retry backoff")
     if skipped_cooldown:
         logger.info(f"Skipped {skipped_cooldown} translations that completed within the re-queue cooldown")
+    if skipped_duplicates:
+        logger.info(f"Skipped {skipped_duplicates} translations that were already queued")
+    if deferred:
+        logger.info(f"Deferred {deferred} translations to the next scan cycle: "
+                    f"MAX_TRANSLATIONS_PER_SCAN={max_translations_per_scan} is exhausted")
     return queued
 
 
@@ -601,27 +614,22 @@ def translation_worker(worker_id, base_url, api_key):
     headers = {"X-API-KEY": api_key}
     with build_worker_client() as client:
         while True:
+            if shutdown_thread_event.is_set():
+                logger.info(f"[Worker: {worker_id}] Shutting down")
+                return
             sub: SubtitleTranslate | None = task_queue.get()
             if sub is None:
-                # Shutdown sentinel put by main() during a graceful shutdown
                 logger.info(f"[Worker: {worker_id}] Shutting down")
                 return
             key = task_key(sub.is_serie, sub.video_id, sub.to_language, sub.to_forced, sub.to_hi)
             logger.info(f"[Worker: {worker_id}] Translating: {sub.base_subtitle.path} to: {sub.to_language}")
             if rate_limit_wait():
-                # A shutdown was requested during the rate-limit wait:
-                # release the task without sending it, so a future run
-                # queues it again
                 task_queue.done(sub)
                 continue
             try:
                 params = {
                     "action": "translate",
                     "language": sub.to_language,
-                    # Bazarr parses booleans by comparing the raw query string
-                    # to "True"/"False" (capitalized). httpx serializes Python
-                    # booleans as lowercase "true"/"false", which Bazarr would
-                    # always read as False, so explicit strings are required.
                     "forced": "True" if sub.to_forced else "False",
                     "hi": "True" if sub.to_hi else "False",
                     "path": sub.base_subtitle.path,
@@ -634,18 +642,17 @@ def translation_worker(worker_id, base_url, api_key):
                 response.raise_for_status()
 
                 logger.info(f"[Worker: {worker_id}] Translation finished")
-                # A success clears the failure counter so a future re-translation
-                # is not blocked by an old failure
                 with failure_lock:
                     failure_counts.pop(key, None)
-                # Record the completion so the scan does not queue a
-                # duplicate while Bazarr is still re-indexing the new subtitle
-                with completion_lock:
-                    recent_completions[key] = time.monotonic()
+                    failure_times.pop(key, None)
+                if requeue_cooldown > 0:
+                    with completion_lock:
+                        recent_completions[key] = time.monotonic()
             except Exception:
                 logger.exception(f"[Worker: {worker_id}] Error while translating: {sub.base_subtitle.path} to: {sub.to_language}")
                 with failure_lock:
                     failure_counts[key] = failure_counts.get(key, 0) + 1
+                    failure_times[key] = time.monotonic()
             finally:
                 task_queue.done(sub)
 
@@ -671,14 +678,12 @@ async def _scan_wanted(client, base_url, api_key, label, wanted_fetch, budget: O
 
     logger.info(f"Found {len(videos)} missing subtitles for {label}")
     subtitles_to_translate = await find_base_language_subtitles_from_missing_subtitles(
-        client, base_url, api_key, videos, budget
+        client, base_url, api_key, videos
     )
     if subtitles_to_translate is None:
         return
 
-    queued = queue_subtitles_for_translation(subtitles_to_translate)
-    if budget is not None:
-        budget.consume(queued)
+    queue_subtitles_for_translation(subtitles_to_translate, budget)
 
 
 async def scan_and_process_series(client, base_url, api_key, budget: Optional[ScanBudget] = None):
@@ -704,6 +709,17 @@ def prune_recent_completions() -> None:
             del recent_completions[key]
 
 
+async def wait_for_queue_drain(deadline: Optional[float]) -> bool:
+    """Wait asynchronously until the queue drains, a signal arrives, or time expires."""
+    while task_queue.unfinished_tasks > 0:
+        if shutdown_event.is_set():
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
 async def main(base_url, api_key, run_once: bool = False):
     worker_threads = []
     for i in range(num_workers):
@@ -711,17 +727,11 @@ async def main(base_url, api_key, run_once: bool = False):
         t.start()
         worker_threads.append(t)
 
-    # One shared client for all API calls instead of a new client per request
     async with httpx.AsyncClient(timeout=30) as client:
-        # Fail fast: verify Bazarr is reachable and the API key is valid
-        # before entering the scan loop, so a wrong URL or key is reported
-        # immediately instead of as repeated scan failures
         await verify_bazarr_connection(client, base_url, api_key)
 
         while not shutdown_event.is_set():
             prune_recent_completions()
-            # A fresh budget per cycle, shared by the series and the movies
-            # scan so MAX_TRANSLATIONS_PER_SCAN caps the whole cycle
             budget = ScanBudget(max_translations_per_scan)
             try:
                 if series_scan:
@@ -732,26 +742,33 @@ async def main(base_url, api_key, run_once: bool = False):
                 logger.exception("Uncaught exception during scan")
 
             if run_once:
-                # --once: perform a single cycle and shut down gracefully
-                # instead of sleeping until the next scan interval
                 break
 
             try:
-                # Interruptible sleep: a shutdown signal is honored immediately
-                # instead of only after the full scan interval
                 await asyncio.wait_for(shutdown_event.wait(), timeout=interval_between_scans)
                 break
             except asyncio.TimeoutError:
                 pass
 
-    # Wake all idle workers so they exit cleanly instead of being killed
-    # mid-translation when the process exits
+    shutdown_deadline = time.monotonic() + shutdown_timeout if shutdown_timeout > 0 else None
+    if run_once and not shutdown_event.is_set():
+        drained = await wait_for_queue_drain(shutdown_deadline)
+        if not drained and not shutdown_event.is_set():
+            logger.warning("Shutdown timeout reached before the translation queue drained")
+
     shutdown_thread_event.set()
     for _ in range(num_workers):
         task_queue.put(None)
     for t in worker_threads:
-        t.join(timeout=30)
-    logger.info("Shutdown complete")
+        timeout = None
+        if shutdown_deadline is not None:
+            timeout = max(shutdown_deadline - time.monotonic(), 0)
+        t.join(timeout=timeout)
+    alive = [t for t in worker_threads if t.is_alive()]
+    if alive:
+        logger.warning(f"Shutdown finished with {len(alive)} worker thread(s) still running")
+    else:
+        logger.info("Shutdown complete")
 
 
 def handle_shutdown():
@@ -824,6 +841,10 @@ if __name__ == "__main__":
         print("MAX_RETRIES must be 0 or greater (0 disables the limit)")
         sys.exit(1)
 
+    if retry_backoff < 0:
+        print("RETRY_BACKOFF_SECONDS must be 0 or greater (0 disables backoff)")
+        sys.exit(1)
+
     if max_translations_per_scan < 0:
         print("MAX_TRANSLATIONS_PER_SCAN must be 0 or greater (0 disables the cap)")
         sys.exit(1)
@@ -838,6 +859,14 @@ if __name__ == "__main__":
 
     if requeue_cooldown < 0:
         print("REQUEUE_COOLDOWN_SECONDS must be 0 or greater (0 disables the cooldown)")
+        sys.exit(1)
+
+    if shutdown_timeout < 0:
+        print("SHUTDOWN_TIMEOUT_SECONDS must be 0 or greater (0 disables the timeout)")
+        sys.exit(1)
+
+    if log_backup_count < 0:
+        print("LOG_BACKUP_COUNT must be 0 or greater")
         sys.exit(1)
 
     # Setup logger
@@ -868,9 +897,11 @@ if __name__ == "__main__":
             logger.debug(f"interval_between_scans: {interval_between_scans}")
             logger.debug(f"min_subtitle_age: {min_subtitle_age}")
             logger.debug(f"max_retries: {max_retries}")
+            logger.debug(f"retry_backoff: {retry_backoff}")
             logger.debug(f"max_translations_per_scan: {max_translations_per_scan}")
             logger.debug(f"translation_delay: {translation_delay}")
             logger.debug(f"requeue_cooldown: {requeue_cooldown}")
+            logger.debug(f"shutdown_timeout: {shutdown_timeout}")
             logger.debug(f"dry_run: {dry_run}")
             logger.debug(f"log_level: {log_level}")
             logger.debug(f"log_directory: {log_directory}")
